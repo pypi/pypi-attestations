@@ -9,6 +9,7 @@ import typing
 from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 import sigstore.oidc
 import urllib3
@@ -216,9 +217,9 @@ def _parser() -> argparse.ArgumentParser:
     inspect_command.add_argument(
         "files",
         metavar="FILE",
-        type=Path,
+        type=str,
         nargs="+",
-        help="The file to inspect",
+        help="Local .attestation file or pypi:<distribution filename> to inspect",
     )
 
     convert_command = subcommands.add_parser(
@@ -377,15 +378,30 @@ def _get_direct_url_from_arg(arg: str) -> URIReference:
 
 def _get_provenance_from_pypi(dist: Distribution) -> Provenance:
     """Use PyPI's integrity API to get a distribution's provenance."""
-    filename = dist.name
-    # Filename is already validated when creating the Distribution object
-    if filename.endswith(".tar.gz") or filename.endswith(".zip"):
-        name, version = parse_sdist_filename(filename)
-    else:
-        name, version, _, _ = parse_wheel_filename(filename)
+    return _get_provenance_for_filename(dist.name)
 
-    provenance_url = f"https://pypi.org/integrity/{name}/{version}/{filename}/provenance"
-    response = urllib3.request("GET", provenance_url)
+
+def _get_provenance_for_filename(filename: str) -> Provenance:
+    """Fetch provenance metadata without downloading a distribution."""
+    # Packaging's filename parsers do not reject every URL/path delimiter.
+    if any(c in filename for c in "/\\?#") or not filename.isprintable():
+        _die(f"Invalid distribution filename: {filename!r}")
+    try:
+        if filename.endswith((".tar.gz", ".zip")):
+            name, version = parse_sdist_filename(filename)
+        elif filename.endswith(".whl"):
+            name, version, _, _ = parse_wheel_filename(filename)
+        else:
+            _die(f"Invalid distribution filename: {filename!r}")
+    except (InvalidSdistFilename, InvalidWheelFilename) as e:
+        _die(f"Invalid distribution filename: {e}")
+
+    path = "/".join(quote(part, safe="") for part in (name, str(version), filename))
+    provenance_url = f"https://pypi.org/integrity/{path}/provenance"
+    try:
+        response = urllib3.request("GET", provenance_url)
+    except urllib3.exceptions.HTTPError as e:
+        _die(f"Error downloading provenance: {e}")
     if response.status == 403:
         _die("Access to provenance is temporarily disabled by PyPI administrators")
     elif response.status == 404:
@@ -480,34 +496,64 @@ def _inspect(args: argparse.Namespace) -> None:
 
     Warning: The information displayed from the attestations are not verified.
     """
-    attestation_files = [f for f in args.files if f.suffix == ".attestation"]
+    attestation_files = [
+        Path(f)
+        for f in args.files
+        if not f.startswith("pypi:") and Path(f).suffix == ".attestation"
+    ]
     _validate_files(attestation_files, should_exist=True)
-    for file_path in attestation_files:
-        try:
-            attestation = Attestation.model_validate_json(file_path.read_bytes())
-        except ValidationError as validation_error:
-            _die(f"Invalid attestation ({file_path}): {validation_error}")
-
+    for arg in args.files:
         _logger.info(
             "Warning: The information displayed below are not verified, they are only "
             "displayed. Use the verify command to verify them."
         )
+        if arg.startswith("pypi:"):
+            provenance = _get_provenance_for_filename(arg[5:])
+            _logger.info(f"PyPI: {arg}")
+            if not provenance.attestation_bundles:
+                _logger.info("No attestation bundles present")
+            for bundle_index, bundle in enumerate(provenance.attestation_bundles, 1):
+                _logger.info(f"Bundle {bundle_index}")
+                _logger.info("Publisher (unverified provenance metadata):")
+                _logger.info(json.dumps(bundle.publisher.model_dump(mode="json"), sort_keys=True))
+                if not bundle.attestations:
+                    _logger.info("No attestations present")
+                for attestation_index, attestation in enumerate(bundle.attestations, 1):
+                    location = f"{arg}, Bundle {bundle_index}, Attestation {attestation_index}"
+                    _logger.info(location)
+                    _inspect_attestation(attestation, args.dump_bytes, location)
+        else:
+            file_path = Path(arg)
+            if file_path.suffix != ".attestation":
+                continue
+            try:
+                attestation = Attestation.model_validate_json(file_path.read_bytes())
+            except (OSError, ValidationError) as e:
+                _die(f"Invalid attestation ({file_path}): {e}")
+            _logger.info(f"File: {file_path}")
+            _inspect_attestation(attestation, args.dump_bytes, str(file_path))
 
-        _logger.info(f"File: {file_path}")
+
+def _inspect_attestation(attestation: Attestation, dump_bytes: bool, location: str) -> None:
+    """Display one unverified attestation, with errors attributed to its input."""
+    try:
         _logger.info(f"Version: {attestation.version}")
 
         decoded_statement = json.loads(attestation.envelope.statement.decode())
 
         _logger.info("Statement:")
-        _logger.info(f"\tType: {decoded_statement['_type']}")
+        _logger.info(f"\tType: {json.dumps(decoded_statement['_type'])}")
         _logger.info("\tSubject:")
         for subject in decoded_statement["subject"]:
-            _logger.info(f"\t\t{subject['name']} (digest: {subject['digest']['sha256']})")
+            _logger.info(
+                f"\t\t{json.dumps(subject['name'])} "
+                f"(digest: {json.dumps(subject['digest']['sha256'])})"
+            )
 
-        _logger.info(f"\tPredicate type: {decoded_statement['predicateType']}")
-        _logger.info(f"\tPredicate: {decoded_statement['predicate']}")
+        _logger.info(f"\tPredicate type: {json.dumps(decoded_statement['predicateType'])}")
+        _logger.info(f"\tPredicate: {json.dumps(decoded_statement['predicate'])}")
 
-        if args.dump_bytes:
+        if dump_bytes:
             _logger.info(f"Signature: {attestation.envelope.signature!r}")
 
         # Verification Material
@@ -518,17 +564,53 @@ def _inspect(args: argparse.Namespace) -> None:
         _logger.info("Certificate:")
         san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName)
         _logger.info(
-            f"\tSubjects (suitable for `--identity`): {[name.value for name in san.value]}"
+            f"\tSubjects (suitable for `--identity`): {ascii([name.value for name in san.value])}"
         )
-        _logger.info(f"\tIssuer: {certificate.issuer.rfc4514_string()}")
+        _logger.info(
+            f"\tCertificate issuer (X.509): {json.dumps(certificate.issuer.rfc4514_string())}"
+        )
         _logger.info(f"\tValidity: {certificate.not_valid_after_utc}")
+
+        # Values are certificate claims, not verified facts or publisher metadata.
+        # Keep the different digests distinct and do not infer absent claims.
+        claims = attestation.certificate_claims
+        claim_labels = {
+            "1.3.6.1.4.1.57264.1.8": "OIDC issuer",
+            "1.3.6.1.4.1.57264.1.9": "Build signer URI",
+            "1.3.6.1.4.1.57264.1.10": "Build signer digest",
+            "1.3.6.1.4.1.57264.1.11": "Runner environment",
+            "1.3.6.1.4.1.57264.1.12": "Source repository URI",
+            "1.3.6.1.4.1.57264.1.13": "Source repository digest",
+            "1.3.6.1.4.1.57264.1.14": "Source repository ref",
+            "1.3.6.1.4.1.57264.1.15": "Source repository identifier",
+            "1.3.6.1.4.1.57264.1.16": "Source repository owner URI",
+            "1.3.6.1.4.1.57264.1.17": "Source repository owner identifier",
+            "1.3.6.1.4.1.57264.1.18": "Build config URI (workflow)",
+            "1.3.6.1.4.1.57264.1.19": "Build config digest",
+            "1.3.6.1.4.1.57264.1.20": "Build trigger",
+            "1.3.6.1.4.1.57264.1.21": "Run invocation URI",
+            "1.3.6.1.4.1.57264.1.22": "Source repository visibility at signing",
+        }
+        _logger.info("Certificate claims (unverified):")
+        for oid, label in claim_labels.items():
+            value = json.dumps(claims[oid]) if oid in claims else "not present"
+            _logger.info(f"\t{label}: {value}")
 
         # Transparency Log
         _logger.info(
             f"Transparency Log ({len(verification_material.transparency_entries)} entries):"
         )
         for idx, entry in enumerate(verification_material.transparency_entries):
-            _logger.info(f"\tLog Index: {entry['logIndex']}")
+            _logger.info(f"\tLog Index: {json.dumps(entry['logIndex'])}")
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        x509.ExtensionNotFound,
+        x509.DuplicateExtension,
+        x509.UnsupportedGeneralNameType,
+    ) as e:
+        _die(f"Invalid attestation ({location}): {e}")
 
 
 def _verify_attestation(args: argparse.Namespace) -> None:

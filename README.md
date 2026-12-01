@@ -124,15 +124,42 @@ make package
 pypi-attestations sign dist/pypi_attestations-*.whl
 ```
 
-### Inspecting a PEP 740 Attestation
+### Inspecting attestations
 
 > [!WARNING]
-> Inspecting does not mean verifying. It only prints the structure of
-> the attestation.
+> Inspecting does not mean verifying. It only displays unverified attestation
+> content and certificate claims. Use `verify` to check signatures, identity,
+> transparency information, and the artifact itself.
 
 ```bash
 pypi-attestations inspect dist/pypi_attestations-*.whl.publish.attestation
+
+# Read all attestations in a distribution's public PyPI provenance
+pypi-attestations inspect pypi:sigstore-4.2.0-py3-none-any.whl
+
+# Local .attestation files and PyPI distribution filenames can be mixed
+pypi-attestations inspect --dump-bytes local.publish.attestation pypi:example-1.0.tar.gz
 ```
+
+The `pypi:` input accepts a wheel or source distribution filename (`.whl`,
+`.tar.gz`, or `.zip`). It retrieves only provenance metadata from the PyPI
+Integrity API; it does not download or execute the distribution. A file with
+no published provenance produces an error.
+
+Inputs are shown in order, with every bundle and attestation identified.
+Each bundle's publisher metadata is shown separately from the certificate
+claims of each attestation. Claims include source repository URI, ref and
+digest, build config URI (workflow), build signer URI, their distinct digests,
+and OIDC issuer when present. Missing claims are marked `not present`; they
+are not inferred from publisher metadata or other fields. Empty bundles and
+attestation lists are reported explicitly. Quoted values escape control
+characters, so untrusted claim text cannot introduce new output lines.
+
+`--dump-bytes` also displays the signature bytes for each attestation. Invalid
+provenance or malformed attestation content stops inspection with an error;
+earlier output does not indicate that all inputs succeeded. None of this
+display verifies the publisher or certificate claims, or confirms that a
+distribution matches the displayed provenance.
 
 ### Verifying a PEP 740 Attestation
 
