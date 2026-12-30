@@ -774,7 +774,7 @@ class AttestationBundle(BaseModel):
     The publisher associated with this set of attestations.
     """
 
-    attestations: list[Attestation]
+    attestations: Annotated[list[Attestation], MinLen(1)]
     """
     The list of attestations included in this bundle.
     """
@@ -788,7 +788,7 @@ class Provenance(BaseModel):
     The provenance object's version, which is always 1.
     """
 
-    attestation_bundles: list[AttestationBundle]
+    attestation_bundles: Annotated[list[AttestationBundle], MinLen(1)]
     """
     One or more attestation "bundles".
     """

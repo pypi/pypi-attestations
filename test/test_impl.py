@@ -719,7 +719,18 @@ class TestPublisher:
             )
 
 
+class TestAttestationBundle:
+    def test_empty_attestations(self) -> None:
+        publisher = impl.GitHubPublisher(repository="foo/bar", workflow="publish.yml")
+        with pytest.raises(ValidationError, match="at least 1 item"):
+            impl.AttestationBundle(publisher=publisher, attestations=[])
+
+
 class TestProvenance:
+    def test_empty_attestation_bundles(self) -> None:
+        with pytest.raises(ValidationError, match="at least 1 item"):
+            impl.Provenance(attestation_bundles=[])
+
     def test_version(self) -> None:
         attestation = impl.Attestation.model_validate_json(dist_attestation_path.read_bytes())
         provenance = impl.Provenance(
