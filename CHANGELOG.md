@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Empty attestation bundles and bundles containing empty
+  attestation sets are now rejected.
+
 ## [0.0.32]
 
 ### Changed
@@ -404,4 +409,3 @@ This is a corrective release for [0.0.14].
 [0.0.3]: https://github.com/pypi/pypi-attestations/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/pypi/pypi-attestations/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/pypi/pypi-attestations/releases/tag/v0.0.1
-
